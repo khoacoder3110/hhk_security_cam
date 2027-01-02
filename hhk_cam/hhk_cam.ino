@@ -33,13 +33,13 @@
 #define PCLK_GPIO_NUM  13
 
 //Connection
-const char* ssid = "wifi_phongthi";
-const char* password = "123456789";
-const char* mqtt_server = "192.168.31.182";
+const char* ssid = "Le Van Rot";
+const char* password = "12345678";
+const char* mqtt_server = "192.168.1.12";
 const int   mqtt_port = 1883;
 const char* mqtt_user = "esp32_client";
 const char* mqtt_pass = "123456";
-const char* api_host = "192.168.31.193";
+const char* api_host = "192.168.1.10";
 const int api_port = 8000;
 
 //Parts init
@@ -116,13 +116,13 @@ bool initCamera() {
   c.pin_sccb_scl = SIOC_GPIO_NUM;     // and pin_sscb_scl
   c.pin_pwdn  = PWDN_GPIO_NUM;
   c.pin_reset = RESET_GPIO_NUM;
-  c.xclk_freq_hz = 20000000;
+  c.xclk_freq_hz = 10000000;
   c.pixel_format = PIXFORMAT_JPEG;
-  c.frame_size   = FRAMESIZE_VGA;     // 640x480: plenty for snapshots
-  c.jpeg_quality = 12;                // lower number = better quality, bigger file
+  c.frame_size   = FRAMESIZE_QVGA;
+  c.jpeg_quality = 12;
   c.fb_count     = 2;
   c.fb_location  = CAMERA_FB_IN_PSRAM;
-  c.grab_mode    = CAMERA_GRAB_LATEST;
+  c.grab_mode    = CAMERA_GRAB_WHEN_EMPTY;
 
   esp_err_t err = esp_camera_init(&c);
   if (err != ESP_OK) {
@@ -133,6 +133,7 @@ bool initCamera() {
   sensor_t* s = esp_camera_sensor_get();
   if (s->id.PID == OV3660_PID) {      // OV3660 quirks (same as the official example)
     s->set_vflip(s, 1);
+    s->set_hmirror(s, 1); 
     s->set_brightness(s, 1);
     s->set_saturation(s, -2);
   }
@@ -243,34 +244,77 @@ void sendHeartbeat() { //sync request to server
   Serial.println(code);
   http.end();
 }
-void sendPicture() {
-  camera_fb_t* fb = esp_camera_fb_get();
-  if (!fb) return;
 
-  String head = "--xx\r\nContent-Disposition: form-data; name=\"macaddr\"\r\n\r\n" + macaddr +
+bool sendPicture() {
+  camera_fb_t* fb = esp_camera_fb_get();
+
+  if (!fb) {
+    Serial.println("Camera capture failed!");
+    return false;
+  }
+
+  String head =
+    "--xx\r\nContent-Disposition: form-data; name=\"macaddr\"\r\n\r\n" + macaddr +
     "\r\n--xx\r\nContent-Disposition: form-data; name=\"password\"\r\n\r\n" + prefs.getString("key", "") +
     "\r\n--xx\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.jpg\"\r\nContent-Type: image/jpeg\r\n\r\n";
+
   String tail = "\r\n--xx--\r\n";
 
   size_t total = head.length() + fb->len + tail.length();
-  uint8_t* body = (uint8_t*) ps_malloc(total);      // one buffer, in PSRAM
+
+  uint8_t* body = (uint8_t*) ps_malloc(total);
+
+  bool personDetected = false;
+
   if (body) {
     memcpy(body, head.c_str(), head.length());
     memcpy(body + head.length(), fb->buf, fb->len);
-    memcpy(body + head.length() + fb->len, tail.c_str(), tail.length());
+    memcpy(body + head.length() + fb->len,
+           tail.c_str(), tail.length());
 
     HTTPClient http;
-    http.begin(String("http://") + api_host + ":" + api_port + "/picture/upload");
-    http.setTimeout(4000);
-    http.addHeader("Content-Type", "multipart/form-data; boundary=xx");
+
+    http.begin(String("http://") + api_host + ":" +
+               api_port + "/picture/upload");
+
+    http.setTimeout(10000);
+
+    http.addHeader("Content-Type",
+                   "multipart/form-data; boundary=xx");
+
     int code = http.POST(body, total);
-    Serial.println(code);
-    if (code != 200) Serial.println(http.getString());
+
+    String response = http.getString();
+
+    Serial.printf("Picture upload HTTP: %d\n", code);
+    Serial.println(response);
+
+    // FastAPI trả về 201 nếu có người
+    // FastAPI trả về 200 nếu không có người
+    if (code == 201 &&
+        response.indexOf("\"person_detected\":true") >= 0) {
+
+      personDetected = true;
+
+      Serial.println("AI CONFIRMED: PERSON DETECTED!");
+
+    } else {
+
+      Serial.println("AI: NO PERSON DETECTED!");
+    }
+
     http.end();
     free(body);
+
+  } else {
+    Serial.println("PSRAM allocation failed!");
   }
+
   esp_camera_fb_return(fb);
+
+  return personDetected;
 }
+
 void sendStream() {
   camera_fb_t* fb = esp_camera_fb_get();
   if (!fb) {
@@ -349,8 +393,13 @@ void loop() {
         ring.show();
         if (!stream_active) delay(1000);
       }
-      sendPicture();
-      startAlarm();
+      bool personDetected = sendPicture();
+      if (personDetected) {
+          Serial.println("PERSON CONFIRMED - ALARM ON");
+          startAlarm();
+      } else {
+          Serial.println("NO PERSON - ALARM OFF");
+      }
       ring.clear();
       ring.show();
     }
